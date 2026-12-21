@@ -30,29 +30,63 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
+      # The signing key since 2026-12-21 (NEW_KEYSTORE_BASE64, alias KEY_ALIAS, one password for
+      # store and key). The original key was retired: its password was weak.
       - name: Decode keystore
-        if: ${{ env.KEYSTORE_BASE64 != '' }}
         env:
-          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
-        run: echo "$KEYSTORE_BASE64" | base64 --decode > release-keystore.jks
+          NEW_KEYSTORE_BASE64: ${{ secrets.NEW_KEYSTORE_BASE64 }}
+        run: |
+          [ -n "$NEW_KEYSTORE_BASE64" ] || { echo "NEW_KEYSTORE_BASE64 is not set"; exit 1; }
+          echo "$NEW_KEYSTORE_BASE64" | base64 --decode > release-keystore.jks
 
       - name: Create keystore.properties
-        if: ${{ env.KEYSTORE_BASE64 != '' }}
         env:
-          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          NEW_KEY_PASSWORD: ${{ secrets.NEW_KEY_PASSWORD }}
         run: |
           cat > keystore.properties << EOF
           storeFile=../release-keystore.jks
-          storePassword=$STORE_PASSWORD
+          storePassword=$NEW_KEY_PASSWORD
           keyAlias=$KEY_ALIAS
-          keyPassword=$KEY_PASSWORD
+          keyPassword=$NEW_KEY_PASSWORD
           EOF
 
       - name: Build release APK
         run: ./gradlew assembleRelease
+
+      # Key rotation: installs signed with the original key (up to 1.3.4) take this update only
+      # with the lineage (signing/sourcedrop-lineage.bin, public: certificates and signatures, no
+      # private key), signed by the original key, naming the new one as its successor. Android 9+
+      # (minSdk 28) reads only the v3 signature, so v1/v2 are off and the original key isn't
+      # needed. The lineage gives the original key no rollback right: once a phone has this
+      # update, an APK signed only with the original key can't update it. The release fails
+      # unless the v3 signer is the new key and the lineage starts from the original one.
+      - name: Add the key rotation
+        env:
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          NEW_KEY_PASSWORD: ${{ secrets.NEW_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          apksigner="$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -1)apksigner"
+          shopt -s nullglob
+          apks=(app/build/outputs/apk/release/*.apk)
+          [ ${#apks[@]} -gt 0 ] || { echo "No release APK to sign"; exit 1; }
+          for apk in "${apks[@]}"; do
+            "$apksigner" sign \
+              --ks release-keystore.jks --ks-key-alias "$KEY_ALIAS" \
+              --ks-pass env:NEW_KEY_PASSWORD --key-pass env:NEW_KEY_PASSWORD \
+              --lineage signing/sourcedrop-lineage.bin --rotation-min-sdk-version 28 \
+              --v1-signing-enabled false --v2-signing-enabled false \
+              "$apk"
+            certs="$("$apksigner" verify -v --print-certs "$apk")"
+            grep -q 'Verified using v3 scheme (APK Signature Scheme v3): true' <<< "$certs" \
+              || { echo "$apk: no v3 signature"; exit 1; }
+            grep -q 'V3.0 Signer: certificate SHA-256 digest: 03223bd44c62725f1e83e80d1855205fe4862b18ef312255c7ef7d0b25d807ca' <<< "$certs" \
+              || { echo "$apk: v3 signer isn't the new key"; exit 1; }
+            "$apksigner" lineage --in "$apk" --print-certs \
+              | grep -q 'Signer #1 in lineage certificate SHA-256 digest: 3275c659fb962b262b102e4adb648997fddaada7a101fc0ceca0e0a1b07ee6b5' \
+              || { echo "$apk: lineage doesn't start from the original key"; exit 1; }
+          done
 
       - name: Build debug APK (fallback)
         if: failure()
